@@ -16,7 +16,7 @@ jobs:
         uses: docker://alpine:3.19  # literal required
         shell: sh
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ cloudbees.scm.token }}
           REPO: anuddeeph2/sp-evidence-demo
         run: |
           apk add --no-cache curl jq >/dev/null
