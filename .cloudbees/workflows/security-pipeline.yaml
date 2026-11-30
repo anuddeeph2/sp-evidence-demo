@@ -17,6 +17,7 @@ on:
 
 jobs:
   wait-codeql:
+    runs-on: anup-sp-1   # edge runner mac-docker-runner-sp-1; the schema accepts one string (labels: sp-dev-tests-1, anup-sp-1, docker-1, os:darwin, arch:arm64, self-hosted)
     outputs:
       head_sha: ${{ steps.codeql.outputs.head_sha }}
     steps:
@@ -59,6 +60,7 @@ jobs:
           exit 1
 
   jenkins:
+    runs-on: anup-sp-1
     needs: wait-codeql
     outputs:
       build_number: ${{ steps.build.outputs.build_number }}
@@ -112,6 +114,7 @@ jobs:
           exit 1
 
   evidence:
+    runs-on: anup-sp-1
     needs: [wait-codeql, jenkins]
     steps:
       - name: Count open CodeQL and Dependabot alerts
