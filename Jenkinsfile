@@ -1,5 +1,45 @@
-// Fictional demo. Test: send the latest CodeQL analysis (SARIF) from GitHub to the Unify Security Center.
-// Docs: CloudBees Unify "Configure CI security scanning" (registerSecurityScan, format sarif, scanner CodeQL).
+// Fictional demo. Send the latest CodeQL analysis (SARIF) from GitHub to the Unify Security Center.
+// Path used: Unify Run API (create run, attach SARIF, finalize), because the native registerSecurityScan step
+// answered errorCode=5 / HTTP 404 for this component (see STEPS-evidence-codeql-dependabot.md).
+// Run API source: wrapper adapted from reference-templates/.../run-api/unify-integration.groovy (live-tested 2026-10-30).
+// NOTE: the Run API paths are not in the public CloudBees docs pages we could read; treat as an unsupported workaround.
+
+def callUnify(method, path, Map opts = [:]) {
+  def tag      = path.toString().replaceAll('[^A-Za-z0-9]', '_')
+  def respFile = "${env.WORKSPACE}/.unify-resp-${tag}.json"
+  def bodyFile = "${env.WORKSPACE}/.unify-body-${tag}.json"
+  def authCfg  = "${env.WORKSPACE}/.unify-auth-${tag}.cfg"
+  def dataArgs = ''
+  if (opts.json != null) {
+    writeFile file: bodyFile, text: opts.json
+    dataArgs = "-H 'Content-Type: application/json' -d @${bodyFile}"
+  } else if (opts.formFile) {
+    dataArgs = "-F 'file=@${opts.formFile}'"
+  }
+  // token goes through a 0600 curl config file written from the bound credential, never into process arguments
+  def httpCode = sh(script: """
+      trap "rm -f '${authCfg}'" EXIT
+      (umask 077; printf 'header = "Authorization: Bearer %s"\\n' "\$UNIFY_TOKEN" > '${authCfg}')
+      curl -sS --connect-timeout 10 --max-time 120 -K '${authCfg}' -o '${respFile}' -w '%{http_code}' -X ${method} \\
+        '${env.UNIFY_API_BASE}${path}' ${dataArgs}
+    """, returnStdout: true).trim()
+  def respBody = fileExists(respFile) ? readFile(respFile) : ''
+  sh "rm -f '${bodyFile}' '${authCfg}' '${respFile}'"
+  echo "Unify API ${method} ${path} -> HTTP ${httpCode}"
+  if (!(httpCode ==~ /^2\d\d$/)) {
+    error("Unify API ${method} ${path} failed with HTTP ${httpCode}: ${respBody}")
+  }
+  return respBody
+}
+
+def extractJsonField(json, field) {
+  def f = "${env.WORKSPACE}/.unify-extract.json"
+  writeFile file: f, text: json
+  return sh(script: "grep -o '\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' '${f}' | head -1 | sed -E 's/.*:[[:space:]]*\"//; s/\"\$//'", returnStdout: true).trim()
+}
+
+def nowUtc() { return sh(script: "date -u '+%Y-%m-%dT%H:%M:%SZ'", returnStdout: true).trim() }
+
 pipeline {
   agent {
     kubernetes {
@@ -21,9 +61,11 @@ spec:
   }
   options { disableConcurrentBuilds() }
   environment {
-    REPO = 'anuddeeph2/sp-evidence-demo'
-    // Jenkins credential (username + token). Needs read access to Code scanning alerts.
-    GH_CRED_ID = 'github-credentials'
+    REPO           = 'anuddeeph2/sp-evidence-demo'
+    GH_CRED_ID     = 'github-credentials'                              // Jenkins credential with code-scanning read access (verified 2026-11-30)
+    COMPONENT_ID   = 'd2982181-865e-46ef-97e5-a81676667e19'            // Unify component sp-evidence-demo (org sp-digital)
+    UNIFY_API_BASE = 'https://api.cloudbees.io'
+    UNIFY_TOKEN    = credentials('cloudbees-unify-api-token')          // secret text (verified 2026-11-30)
   }
   stages {
     stage('Fetch CodeQL SARIF from GitHub') {
@@ -33,7 +75,6 @@ spec:
             sh '''
               set -eu
               umask 077
-              # token goes through a 0600 curl config file, not process arguments
               printf 'header = "Authorization: Bearer %s"\\n' "$GH_TOKEN" > .curl-cfg
               CODE=$(curl -sS -K .curl-cfg -G -H "Accept: application/vnd.github+json" \\
                 --data-urlencode "ref=refs/heads/${BRANCH_NAME}" --data-urlencode "per_page=1" \\
@@ -54,13 +95,41 @@ spec:
         }
       }
     }
-    stage('Register CodeQL scan in Unify') {
+    stage('Publish CodeQL SARIF to Unify (Run API)') {
       steps {
-        registerSecurityScan(artifacts: 'codeql*.sarif', format: 'sarif', scanner: 'CodeQL', archive: true)
+        container('curl') {
+          script {
+            def sarif = sh(script: "ls codeql-*.sarif | head -n 1", returnStdout: true).trim()
+            def body = groovy.json.JsonOutput.toJson([
+              scmRef      : "refs/heads/${env.BRANCH_NAME}",
+              workflowName: env.JOB_NAME,
+              toolType    : 'JENKINS',
+              url         : env.BUILD_URL,
+              trigger     : 'PUSH',
+              actorName   : 'jenkins',
+              status      : 'STARTED',
+              startedAt   : nowUtc(),
+              commitSha   : (env.GIT_COMMIT ?: ''),
+              runNumber   : env.BUILD_NUMBER.toInteger()
+            ])
+            def runId = extractJsonField(callUnify('POST', "/v4/components/${env.COMPONENT_ID}/runs", [json: body]), 'runId')
+            if (!runId) { error('Unify createRun returned no runId') }
+            echo "Unify run id: ${runId}"
+            try {
+              callUnify('POST', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results", [formFile: "${env.WORKSPACE}/${sarif}"])
+              callUnify('PATCH', "/v4/components/${env.COMPONENT_ID}/runs/${runId}",
+                        [json: groovy.json.JsonOutput.toJson([status: 'SUCCEEDED', endedAt: nowUtc()])])
+            } catch (e) {
+              callUnify('PATCH', "/v4/components/${env.COMPONENT_ID}/runs/${runId}",
+                        [json: groovy.json.JsonOutput.toJson([status: 'FAILED', endedAt: nowUtc()])])
+              throw e
+            }
+          }
+        }
       }
     }
   }
   post {
-    always { sh 'rm -f .curl-cfg analyses.json' }
+    always { sh 'rm -f .curl-cfg analyses.json .unify-*' }
   }
 }
