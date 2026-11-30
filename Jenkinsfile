@@ -13,6 +13,8 @@ def callUnify(method, path, Map opts = [:]) {
   if (opts.json != null) {
     writeFile file: bodyFile, text: opts.json
     dataArgs = "-H 'Content-Type: application/json' -d @${bodyFile}"
+  } else if (opts.jsonFile) {
+    dataArgs = "-H 'Content-Type: application/json' -d @${opts.jsonFile}"
   } else if (opts.formFile) {
     dataArgs = "-F 'file=@${opts.formFile}'"
   }
@@ -116,7 +118,26 @@ spec:
             if (!runId) { error('Unify createRun returned no runId') }
             echo "Unify run id: ${runId}"
             try {
-              callUnify('POST', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results", [formFile: "${env.WORKSPACE}/${sarif}"])
+              // JSON body with scanner and format (the multipart upload sent neither; no CodeQL tool appeared in the Security Center)
+              withEnv(["SARIF=${sarif}"]) {
+                sh '''
+                  set -eu
+                  {
+                    printf '{"securityResults":[{"file":"%s","generatedAt":"%s","format":"sarif","scanner":"CodeQL","report":"' "$SARIF" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+                    base64 -w 0 "$SARIF"
+                    printf '"}]}'
+                  } > .unify-sarif-body.json
+                  echo "request body bytes: $(wc -c < .unify-sarif-body.json)"
+                '''
+              }
+              callUnify('POST', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results", [jsonFile: "${env.WORKSPACE}/.unify-sarif-body.json"])
+              // diagnostic: what did Unify store for this run?
+              def stored = callUnify('GET', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results")
+              writeFile file: "${env.WORKSPACE}/.unify-findings.json", text: stored
+              sh '''
+                echo "stored findings response bytes: $(wc -c < .unify-findings.json)"
+                grep -o '"toolName"[[:space:]]*:[[:space:]]*"[^"]*"' .unify-findings.json | sort | uniq -c || echo "no toolName entries"
+              '''
               callUnify('PATCH', "/v4/components/${env.COMPONENT_ID}/runs/${runId}",
                         [json: groovy.json.JsonOutput.toJson([status: 'SUCCEEDED', endedAt: nowUtc()])])
             } catch (e) {
