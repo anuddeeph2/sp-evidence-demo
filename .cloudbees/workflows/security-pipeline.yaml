@@ -66,6 +66,7 @@ jobs:
       build_number: ${{ steps.build.outputs.build_number }}
       build_result: ${{ steps.build.outputs.build_result }}
       build_url: ${{ steps.build.outputs.build_url }}
+      stages_md: ${{ steps.build.outputs.stages_md }}
     steps:
       - name: Run the Jenkins pipeline and wait for it
         id: build
@@ -99,11 +100,23 @@ jobs:
             NUM="$(printf '%s' "$R" | jq -r '.number // 0' 2>/dev/null || echo 0)"
             BUILDING="$(printf '%s' "$R" | jq -r '.building' 2>/dev/null || echo true)"
             RESULT="$(printf '%s' "$R" | jq -r '.result // "RUNNING"' 2>/dev/null || echo RUNNING)"
+            if [ "$NUM" -gt "$PREV" ]; then
+              # stage status of this build (same wfapi approach as the IGS income and sample-spring-boot-app workflows)
+              WF="$(curl -sS -K "$CFG" "$BASE/$JOB/$NUM/wfapi/describe" || true)"
+              printf '%s' "$WF" | jq -r '.stages[]? | "    \(.status)  \(.name)  (\((.durationMillis // 0) / 1000 | floor)s)"' 2>/dev/null || echo "    (stages not available yet)"
+            fi
             if [ "$NUM" -gt "$PREV" ] && [ "$BUILDING" = "false" ]; then
               echo "Jenkins build #$NUM finished: $RESULT"
               printf '%s' "$NUM" > "$CLOUDBEES_OUTPUTS/build_number"
               printf '%s' "$RESULT" > "$CLOUDBEES_OUTPUTS/build_result"
               printf '%s' "$BASE/$JOB/$NUM/" > "$CLOUDBEES_OUTPUTS/build_url"
+              STAGES="$(printf '%s' "$WF" | jq -r '.stages[]? | "| \(.name) | \(.status) | \((.durationMillis // 0) / 1000 | floor)s |"' 2>/dev/null || true)"
+              printf '%s' "${STAGES:-| (no stage data) | n/a | n/a |}" > "$CLOUDBEES_OUTPUTS/stages_md"
+              printf '%s' "$WF" | jq -r '.stages[]? | select(.status == "FAILED") | "  ERROR in [" + .name + "]: " + (.error.message // "see console")' 2>/dev/null || true
+              if [ "$RESULT" != "SUCCESS" ]; then
+                echo "Last 30 lines of the Jenkins console:"
+                curl -sS -K "$CFG" "$BASE/$JOB/$NUM/consoleText" | tail -n 30 | sed 's/^/    /' || true
+              fi
               rm -f "$CFG" "$JAR"
               [ "$RESULT" = "SUCCESS" ] || { echo "Jenkins build did not succeed" >&2; exit 1; }
               exit 0
@@ -161,4 +174,8 @@ jobs:
             | Dependabot | ${{ steps.counts.outputs.dependabot_status }} | ${{ steps.counts.outputs.dependabot_critical }} | ${{ steps.counts.outputs.dependabot_high }} | ${{ steps.counts.outputs.dependabot_medium }} | ${{ steps.counts.outputs.dependabot_low }} | ${{ steps.counts.outputs.dependabot_total }} |
 
             Jenkins pipeline: build #${{ needs.jenkins.outputs.build_number }}, result ${{ needs.jenkins.outputs.build_result }} ([console](${{ needs.jenkins.outputs.build_url }})). It fetched the CodeQL SARIF and sent it to the Unify Run API.
+
+            | Jenkins stage | Status | Duration |
+            |---------------|--------|----------|
+            ${{ needs.jenkins.outputs.stages_md }}
             Counts are open alerts read from the GitHub REST API at run time.
