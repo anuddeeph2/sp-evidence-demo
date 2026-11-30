@@ -1,0 +1,161 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: security-pipeline
+
+# Chain: wait for the GitHub CodeQL analysis -> run the Jenkins pipeline (fetches the SARIF and sends it to Unify)
+# -> publish the CodeQL and Dependabot alert counts as evidence.
+# Secrets: GH_TOKEN (GitHub fine-grained token: Code scanning alerts read, Dependabot alerts read; Actions write is
+# optional and only needed so this workflow can start the CodeQL action itself), CBCI_USER and CBCI_TOKEN (Jenkins API login).
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to scan
+        type: string
+        required: false
+        default: feature/initial
+
+jobs:
+  wait-codeql:
+    outputs:
+      head_sha: ${{ steps.codeql.outputs.head_sha }}
+    steps:
+      - name: Wait for the CodeQL analysis of the branch head
+        id: codeql
+        uses: docker://alpine:3.19  # literal required
+        shell: sh
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          REPO: anuddeeph2/sp-evidence-demo
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -eu
+          apk add --no-cache curl jq >/dev/null
+          CFG="$(mktemp)"; chmod 600 "$CFG"
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$CFG"
+          printf 'header = "Accept: application/vnd.github+json"\n' >> "$CFG"
+          api() { curl -sS -K "$CFG" "https://api.github.com/repos/$REPO/$1"; }
+          HEAD_SHA="$(api "branches/$BRANCH" | jq -r '.commit.sha // empty')"
+          [ -n "$HEAD_SHA" ] || { echo "Cannot read branch $BRANCH (token or branch name)"; exit 1; }
+          echo "Branch head: $HEAD_SHA"
+          DISPATCHED=no
+          i=0
+          while [ "$i" -lt 30 ]; do
+            SHA="$(api "code-scanning/analyses?ref=refs/heads/$BRANCH&per_page=1" | jq -r 'if type=="array" then (.[0].commit_sha // "") else "" end')"
+            if [ "$SHA" = "$HEAD_SHA" ]; then
+              echo "CodeQL analysis found for $HEAD_SHA"
+              printf '%s' "$HEAD_SHA" > "$CLOUDBEES_OUTPUTS/head_sha"
+              rm -f "$CFG"
+              exit 0
+            fi
+            if [ "$DISPATCHED" = "no" ] && [ "$i" -ge 2 ]; then
+              CODE="$(curl -sS -K "$CFG" -X POST -o /dev/null -w '%{http_code}' -d "{\"ref\":\"$BRANCH\"}" "https://api.github.com/repos/$REPO/actions/workflows/codeql.yml/dispatches")"
+              echo "dispatch codeql.yml: HTTP $CODE (204 = started; 403/404 = token lacks Actions write, waiting for the push-triggered run)"
+              DISPATCHED=yes
+            fi
+            i=$((i+1)); sleep 20
+          done
+          echo "Timed out waiting for the CodeQL analysis of $HEAD_SHA" >&2
+          exit 1
+
+  jenkins:
+    needs: wait-codeql
+    outputs:
+      build_number: ${{ steps.build.outputs.build_number }}
+      build_result: ${{ steps.build.outputs.build_result }}
+      build_url: ${{ steps.build.outputs.build_url }}
+    steps:
+      - name: Run the Jenkins pipeline and wait for it
+        id: build
+        uses: docker://alpine:3.19  # literal required
+        shell: sh
+        env:
+          CBCI_USER: ${{ secrets.CBCI_USER }}
+          CBCI_TOKEN: ${{ secrets.CBCI_TOKEN }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -eu
+          apk add --no-cache curl jq >/dev/null
+          BASE="http://cloudbees-ci.34.75.0.106.nip.io/fitness-tracker"
+          BR_ENC="$(printf '%s' "$BRANCH" | sed 's#/#%2F#g')"
+          JOB="job/sp-security-evidence/job/sp-evidence-demo/job/$BR_ENC"
+          CFG="$(mktemp)"; JAR="$(mktemp)"; chmod 600 "$CFG" "$JAR"
+          printf 'user = "%s:%s"\n' "$CBCI_USER" "$CBCI_TOKEN" > "$CFG"
+          # newest build number before the trigger (0 when none)
+          PREV="$(curl -sS -K "$CFG" "$BASE/$JOB/lastBuild/api/json?tree=number" | jq -r '.number // 0' 2>/dev/null || echo 0)"
+          case "$PREV" in ''|*[!0-9]*) PREV=0;; esac
+          echo "Last Jenkins build before trigger: #$PREV"
+          CRUMB_JSON="$(curl -sS -K "$CFG" -c "$JAR" "$BASE/crumbIssuer/api/json")"
+          FIELD="$(printf '%s' "$CRUMB_JSON" | jq -r '.crumbRequestField')"
+          CRUMB="$(printf '%s' "$CRUMB_JSON" | jq -r '.crumb')"
+          CODE="$(curl -sS -K "$CFG" -b "$JAR" -H "$FIELD: $CRUMB" -X POST -o /dev/null -w '%{http_code}' "$BASE/$JOB/build?delay=0")"
+          echo "trigger: HTTP $CODE"
+          case "$CODE" in 200|201|302) ;; *) echo "Jenkins refused the trigger" >&2; exit 1;; esac
+          i=0
+          while [ "$i" -lt 90 ]; do
+            R="$(curl -sS -K "$CFG" "$BASE/$JOB/lastBuild/api/json?tree=number,building,result" || true)"
+            NUM="$(printf '%s' "$R" | jq -r '.number // 0' 2>/dev/null || echo 0)"
+            BUILDING="$(printf '%s' "$R" | jq -r '.building' 2>/dev/null || echo true)"
+            RESULT="$(printf '%s' "$R" | jq -r '.result // "RUNNING"' 2>/dev/null || echo RUNNING)"
+            if [ "$NUM" -gt "$PREV" ] && [ "$BUILDING" = "false" ]; then
+              echo "Jenkins build #$NUM finished: $RESULT"
+              printf '%s' "$NUM" > "$CLOUDBEES_OUTPUTS/build_number"
+              printf '%s' "$RESULT" > "$CLOUDBEES_OUTPUTS/build_result"
+              printf '%s' "$BASE/$JOB/$NUM/" > "$CLOUDBEES_OUTPUTS/build_url"
+              rm -f "$CFG" "$JAR"
+              [ "$RESULT" = "SUCCESS" ] || { echo "Jenkins build did not succeed" >&2; exit 1; }
+              exit 0
+            fi
+            i=$((i+1)); sleep 10
+          done
+          echo "Timed out waiting for the Jenkins build" >&2
+          exit 1
+
+  evidence:
+    needs: [wait-codeql, jenkins]
+    steps:
+      - name: Count open CodeQL and Dependabot alerts
+        id: counts
+        uses: docker://alpine:3.19  # literal required
+        shell: sh
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          REPO: anuddeeph2/sp-evidence-demo
+        run: |
+          apk add --no-cache curl jq >/dev/null
+          CFG="$(mktemp)"; chmod 600 "$CFG"
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$CFG"
+          printf 'header = "Accept: application/vnd.github+json"\n' >> "$CFG"
+          fetch() {
+            CODE="$(curl -sS -K "$CFG" -o body.json -w '%{http_code}' "https://api.github.com/repos/$REPO/$1?state=open&per_page=100")"
+            if [ "$CODE" = "200" ]; then
+              for SEV in critical high medium low; do
+                N="$(jq --arg s "$SEV" "[ .[] | select($2 == \$s) ] | length" body.json)"
+                printf '%s' "$N" > "$CLOUDBEES_OUTPUTS/$3_$SEV"
+              done
+              printf '%s' "$(jq 'length' body.json)" > "$CLOUDBEES_OUTPUTS/$3_total"
+              printf 'ok' > "$CLOUDBEES_OUTPUTS/$3_status"
+            else
+              echo "$3: GitHub API returned HTTP $CODE" >&2
+              for SEV in critical high medium low total; do printf 'n/a' > "$CLOUDBEES_OUTPUTS/$3_$SEV"; done
+              printf 'HTTP %s' "$CODE" > "$CLOUDBEES_OUTPUTS/$3_status"
+            fi
+          }
+          fetch code-scanning/alerts '(.rule.security_severity_level // "none")' codeql
+          fetch dependabot/alerts '.security_advisory.severity' dependabot
+          rm -f "$CFG" body.json
+
+      - name: Publish security evidence
+        uses: cloudbees-io/publish-evidence-item@v1
+        with:
+          content: |-
+            ## Security pipeline evidence (CodeQL and Dependabot)
+            Repository: [anuddeeph2/sp-evidence-demo](https://github.com/anuddeeph2/sp-evidence-demo/security) | Commit: ${{ needs.wait-codeql.outputs.head_sha }} | Run: ${{ cloudbees.run_id }}
+
+            | Scanner | API status | Critical | High | Medium | Low | Total open |
+            |---------|------------|----------|------|--------|-----|------------|
+            | CodeQL | ${{ steps.counts.outputs.codeql_status }} | ${{ steps.counts.outputs.codeql_critical }} | ${{ steps.counts.outputs.codeql_high }} | ${{ steps.counts.outputs.codeql_medium }} | ${{ steps.counts.outputs.codeql_low }} | ${{ steps.counts.outputs.codeql_total }} |
+            | Dependabot | ${{ steps.counts.outputs.dependabot_status }} | ${{ steps.counts.outputs.dependabot_critical }} | ${{ steps.counts.outputs.dependabot_high }} | ${{ steps.counts.outputs.dependabot_medium }} | ${{ steps.counts.outputs.dependabot_low }} | ${{ steps.counts.outputs.dependabot_total }} |
+
+            Jenkins pipeline: build #${{ needs.jenkins.outputs.build_number }}, result ${{ needs.jenkins.outputs.build_result }} ([console](${{ needs.jenkins.outputs.build_url }})). It fetched the CodeQL SARIF and sent it to the Unify Run API.
+            Counts are open alerts read from the GitHub REST API at run time.
