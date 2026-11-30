@@ -17,6 +17,7 @@ def callUnify(method, path, Map opts = [:]) {
     dataArgs = "-H 'Content-Type: application/json' -d @${opts.jsonFile}"
   } else if (opts.formFile) {
     dataArgs = "-F 'file=@${opts.formFile}'"
+    for (k in (opts.formFields ?: [:]).keySet()) { dataArgs += " -F '${k}=${opts.formFields[k]}'" }
   }
   // token goes through a 0600 curl config file written from the bound credential, never into process arguments
   def httpCode = sh(script: """
@@ -118,19 +119,37 @@ spec:
             if (!runId) { error('Unify createRun returned no runId') }
             echo "Unify run id: ${runId}"
             try {
-              // JSON body with scanner and format (the multipart upload sent neither; no CodeQL tool appeared in the Security Center)
-              withEnv(["SARIF=${sarif}"]) {
-                sh '''
-                  set -eu
-                  {
-                    printf '{"securityResults":[{"file":"%s","generatedAt":"%s","format":"sarif","scanner":"CodeQL","report":"' "$SARIF" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-                    base64 -w 0 "$SARIF"
-                    printf '"}]}'
-                  } > .unify-sarif-body.json
-                  echo "request body bytes: $(wc -c < .unify-sarif-body.json)"
-                '''
+              def resultsPath = "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results"
+              def accepted = ''
+              // Variant A: multipart upload plus scanner and format fields (plain multipart gave 202 but no CodeQL tool in the Security Center)
+              try {
+                callUnify('POST', resultsPath, [formFile: "${env.WORKSPACE}/${sarif}", formFields: [scanner: 'CodeQL', format: 'sarif']])
+                accepted = 'A (multipart + scanner/format fields)'
+              } catch (e) {
+                echo "VARIANT A failed: ${e.message}"
               }
-              callUnify('POST', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results", [jsonFile: "${env.WORKSPACE}/.unify-sarif-body.json"])
+              // Variant B: JSON with snake_case names (camelCase securityResults gave HTTP 400 "security_results are required")
+              if (!accepted) {
+                withEnv(["SARIF=${sarif}"]) {
+                  sh '''
+                    set -eu
+                    {
+                      printf '{"security_results":[{"file":"%s","generated_at":"%s","format":"sarif","scanner":"CodeQL","report":"' "$SARIF" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+                      base64 -w 0 "$SARIF"
+                      printf '"}]}'
+                    } > .unify-sarif-body.json
+                    echo "request body bytes: $(wc -c < .unify-sarif-body.json)"
+                  '''
+                }
+                try {
+                  callUnify('POST', resultsPath, [jsonFile: "${env.WORKSPACE}/.unify-sarif-body.json"])
+                  accepted = 'B (JSON snake_case)'
+                } catch (e) {
+                  echo "VARIANT B failed: ${e.message}"
+                }
+              }
+              if (!accepted) { error('All upload variants failed') }
+              echo "ACCEPTED VARIANT: ${accepted}"
               // diagnostic: what did Unify store for this run?
               def stored = callUnify('GET', "/v4/components/${env.COMPONENT_ID}/runs/${runId}/security-results")
               writeFile file: "${env.WORKSPACE}/.unify-findings.json", text: stored
